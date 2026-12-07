@@ -1,0 +1,23 @@
+# Finwire ETL Pipeline v2.0 Dependencies
+
+# Databricks SQL
+databricks-sdk>=0.20.0
+
+# Prefect Orchestration (optional, for orchestration)
+prefect>=2.14.0
+prefect-databricks>=0.5.0
+
+# Data Quality (Great Expectations principles)
+# Note: Full Great Expectations integration optional
+# great-expectations>=0.17.0
+
+# Utilities
+python-dateutil>=2.8.2
+pytz>=2023.3
+
+# Development/Testing
+pytest>=7.4.0
+pytest-cov>=4.1.0
+black>=23.0.0
+pylint>=2.17.0
+mypy>=1.0.0
