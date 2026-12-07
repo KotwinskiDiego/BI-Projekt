@@ -15,6 +15,7 @@ Przykłady:
   python gus_databricks.py --discover "wynagrodzenie"                   # szukanie ID zmiennych w BDL
   python gus_databricks.py --source api --stage fetch --only grunty --max-requests 80
   python gus_databricks.py --source api --only grunty                   # fetch (wznowienie) + silver + kwartalne
+  python gus_databricks.py --runner prefect --source files              # uruchomienie jako Prefect flow
 """
 from __future__ import annotations
 
@@ -37,6 +38,15 @@ from urllib.request import Request, urlopen
 
 import numpy as np
 import pandas as pd
+
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
 # gus_duckdb.py importuje duckdb na poziomie modułu; tu nie jest potrzebny.
 try:
@@ -659,11 +669,11 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--delay-seconds", type=float, default=0.3)
     ap.add_argument("--client-id", default=os.environ.get("BDL_CLIENT_ID"), help="X-ClientId BDL (wyższe limity)")
     ap.add_argument("--discover", default=None, help="szukaj zmiennych BDL po nazwie i wyjdź")
+    ap.add_argument("--runner", choices=("local", "prefect"), default="local")
     return ap.parse_args()
 
 
-def main() -> None:
-    args = parse_args()
+def run_local_pipeline(args: argparse.Namespace) -> None:
     bdl = BdlClient(client_id=args.client_id, max_requests=args.max_requests, delay=args.delay_seconds)
     if args.discover:
         discover(bdl, args.discover)
@@ -705,6 +715,19 @@ def main() -> None:
         if name.startswith(("silver_", "gus_", "ceny_m2")):
             cnt = int(sink.query(f"SELECT COUNT(*) FROM {sink.fq(name)}")[0][0])
             print(f"  - {name:<36} | wierszy: {cnt:,}{'   ⚠️  PUSTA' if cnt == 0 else ''}")
+
+
+def run_prefect_pipeline(args: argparse.Namespace) -> None:
+    from gus_prefect import gus_databricks_flow
+    gus_databricks_flow(vars(args))
+
+
+def main() -> None:
+    args = parse_args()
+    if args.runner == "prefect":
+        run_prefect_pipeline(args)
+    else:
+        run_local_pipeline(args)
 
 
 if __name__ == "__main__":

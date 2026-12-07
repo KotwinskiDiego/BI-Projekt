@@ -40,6 +40,8 @@ Składuje błędy i rekordy wymagające ręcznej analizy.
 - `data_quality.py` + `data_quality_models.py` — walidator i modele raportów.
 - `orchestration.py` + `prefect_compat.py` — taski/flow i warstwa zgodności Prefect.
 - `transform_finwire_to_silver_databricks.py` — przebudowa silver z bronze.
+- `../gus/gus_prefect.py` — osobny Prefect pipeline dla GUS.
+- `../orchestration_master.py` — pipeline nadrzędny uruchamiający Finwire i GUS.
 
 ## Przepływ
 1. Pobranie danych z API.
