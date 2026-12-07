@@ -1,13 +1,21 @@
 import os
 import re
+import unicodedata
 import zipfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
+
+import numpy as np
 import pandas as pd
 import duckdb
 
+try:
+    from scipy.interpolate import PchipInterpolator
+except ImportError:  # fallback: interpolacja liniowa
+    PchipInterpolator = None
+
 BASE_DIR = Path(__file__).resolve().parent
-SEARCH_DIRS = [str(BASE_DIR / 'data' ), str(BASE_DIR)]
+SEARCH_DIRS = [str(BASE_DIR / 'data'), str(BASE_DIR)]
 DB_PATH = str(BASE_DIR / 'hurtownia.duckdb')
 
 NULL_TOKENS = ['', ' ', '-', '.', 'n/a', 'N/A', 'null', 'NULL', 'nan', 'NaN']
@@ -17,14 +25,23 @@ VALID_WOJ_CODES = {'02', '04', '06', '08', '10', '12', '14', '16', '18',
                    '20', '22', '24', '26', '28', '30', '32'}
 VALID_MAKROREGIONS = {'01', '02', '03', '04', '05', '06', '07'}
 
+# Kody Atrybut w GUS/BDL oznaczające "brak danych" (x = wypełnienie niemożliwe/niecelowe)
+MISSING_ATTRS = {'x'}
+
+
+def _nfc(s: str) -> str:
+    return unicodedata.normalize('NFC', s).lower()
+
 
 def find_file(keyword: str) -> str:
+    key = _nfc(keyword)
     for folder in SEARCH_DIRS:
-        if not os.path.exists(folder):
+        if not os.path.isdir(folder):
             continue
         for fname in os.listdir(folder):
-            if keyword.lower() in fname.lower() and not fname.startswith('~$'):
-                return os.path.join(folder, fname)
+            full = os.path.join(folder, fname)
+            if os.path.isfile(full) and key in _nfc(fname) and not fname.startswith('~$'):
+                return full
     raise FileNotFoundError(f"Nie znaleziono pliku: '{keyword}'")
 
 
@@ -37,7 +54,17 @@ def clean_numeric(series: pd.Series) -> pd.Series:
     s = s.str.replace(r'[^\d.\-]', '', regex=True)
     s = s.str.replace(r'\.(?=.*\.)', '', regex=True)
     s = s.mask(s == '', pd.NA)
-    return pd.to_numeric(s, errors='coerce')
+    return pd.to_numeric(s, errors='coerce').astype(float)
+
+
+def mark_missing(df: pd.DataFrame, value_col: str = 'wartosc', zero_is_missing: bool = False) -> pd.DataFrame:
+    """Atrybut 'x' => brak danych (GUS wpisuje wtedy 0,00). Opcjonalnie 0 => brak danych."""
+    if 'Atrybut' in df.columns:
+        flag = df['Atrybut'].astype(str).str.strip().str.lower().isin(MISSING_ATTRS)
+        df.loc[flag, value_col] = np.nan
+    if zero_is_missing:
+        df[value_col] = df[value_col].mask(df[value_col] == 0)
+    return df
 
 
 def extract_quarter(series: pd.Series) -> pd.Series:
@@ -112,6 +139,7 @@ def read_xlsx_safe(file_path: str) -> pd.DataFrame:
         return pd.DataFrame(rows)
 
 
+# ═══════════════════════════ TERC ═══════════════════════════
 def build_silver_terc(terc_path: str) -> dict:
     df = pd.read_csv(terc_path, sep=';', dtype=str, encoding='utf-8-sig')
     df.columns = [c.strip() for c in df.columns]
@@ -161,14 +189,14 @@ def build_silver_terc(terc_path: str) -> dict:
 
 def decode_kts_or_teryt(raw_code, *args) -> tuple[str, str, str]:
     """
-    Kolejność rozpoznawania:
-      1. Czysty 7-cyfrowy TERYT
-      2. <7 cyfr – dopełnienie z lewej zerami
-      3. 12-cyfrowy stary KTS z prefiksem '10' ('100201011000' -> '0201011')
-      4. 12-cyfrowy nowy BDL: MM WW PP ... -> powiat z c[2:6]
-      5. 12-cyfrowy TERYT dopełniony zerami ('146501100000' -> '1465011')
-      6. 11-cyfrowy (Excel uciął wiodące zero z makroregionu):
-         pad do 12 i to samo co w pkt 4 – to naprawia ~50 tys. NULL w ceny_mieszkan
+    Zwraca (teryt_woj, teryt_powiat, teryt_gmina). Kolejność rozpoznawania:
+      1. czysty 7-cyfrowy TERYT
+      2. <7 cyfr – dopełnienie zerami z lewej
+      3. 12 cyfr, stary KTS z prefiksem '10'
+      4. 12 cyfr, TERYT dopełniony zerami z prawej (RODZ != 0)   <- przesunięte PRZED BDL,
+         bo '020401100000' (TERYT) inaczej wyglądał jak makroregion 02 + woj 04
+      5. 12 cyfr, nowy BDL: MM WW PP ... -> powiat z c[2:6]
+      6. 11 cyfr (Excel uciął wiodące zero makroregionu)
     """
     if raw_code is None:
         return '', '', ''
@@ -176,7 +204,7 @@ def decode_kts_or_teryt(raw_code, *args) -> tuple[str, str, str]:
     if not s or s.lower() in ('nan', 'none', ''):
         return '', '', ''
 
-    if 'e' in s.lower() or 'E' in s:
+    if 'e' in s.lower():
         try:
             s = f"{float(s):.0f}"
         except (ValueError, OverflowError):
@@ -186,34 +214,28 @@ def decode_kts_or_teryt(raw_code, *args) -> tuple[str, str, str]:
     if not c or set(c) == {'0'}:
         return '', '', ''
 
-    # 1) 7-cyfrowy TERYT
     if len(c) == 7:
         return c[:2], c[:4], c
 
-    # 2) <7 cyfr – dopełnienie
     if len(c) < 7:
         c = c.zfill(7)
         return c[:2], c[:4], c
 
-    # 3–5) 12-cyfrowy kod
     if len(c) == 12:
-        # stary KTS z prefiksem '10'
         if c[:2] == '10':
             teryt = c[2:9]
             if teryt[:2] in VALID_WOJ_CODES and teryt[6] != '0':
                 return teryt[:2], teryt[:4], teryt
-        # nowy BDL: MM WW PP ...
+
+        if c[7:12] == '00000' and c[6] != '0' and c[:2] in VALID_WOJ_CODES:
+            return c[:2], c[:4], c[:7]
+
         if c[:2] in VALID_MAKROREGIONS and c[2:4] in VALID_WOJ_CODES:
             teryt_pow = c[2:6]
             if teryt_pow[2:4] != '00':
-                # gmina celowo pusta – nie próbujemy zgadywać GG R z nowego BDL;
-                # fallback po nazwie w map_gmina_by_name zadziała dużo lepiej
+                # gmina celowo pusta – fallback po nazwie w map_gmina_by_name
                 return c[2:4], teryt_pow, ''
-        # TERYT dopełniony zerami z prawej
-        if c[7:12] == '00000' and c[:2] in VALID_WOJ_CODES:
-            return c[:2], c[:4], c[:7]
 
-    # 6) 11-cyfrowy – Excel uciął wiodące zero makroregionu
     if len(c) == 11 and c[0] in '1234567':
         c12 = '0' + c
         if c12[:2] in VALID_MAKROREGIONS and c12[2:4] in VALID_WOJ_CODES:
@@ -221,7 +243,6 @@ def decode_kts_or_teryt(raw_code, *args) -> tuple[str, str, str]:
             if teryt_pow[2:4] != '00':
                 return c12[2:4], teryt_pow, ''
 
-    # Ostatnia deska ratunku: przesuwne okno 7-cyfrowe
     for start in range(0, min(6, len(c) - 6)):
         cand = c[start:start + 7]
         if cand[:2] in VALID_WOJ_CODES and cand[6] != '0':
@@ -301,6 +322,7 @@ def map_gmina_by_name(df: pd.DataFrame, terc: dict, debug: bool = True) -> pd.Da
         ref = terc['gmi_lookup'][['teryt_woj', 'nazwa_norm', 'RODZ', 'teryt_gmina', 'teryt_powiat', 'NAZWA']].drop_duplicates().copy()
         ref['RODZ'] = ref['RODZ'].astype(str)
 
+        # (a) nazwa + RODZ z nawiasu
         fb_with_rodz = fb[fb['rodz_from_name'].notna()].copy()
         fb_with_rodz['rodz_key'] = fb_with_rodz['rodz_from_name'].astype(str)
         p1 = fb_with_rodz.merge(
@@ -311,28 +333,28 @@ def map_gmina_by_name(df: pd.DataFrame, terc: dict, debug: bool = True) -> pd.Da
         )
         matched_rids = set(p1['_rid'].unique())
 
+        # (b) sama nazwa w obrębie województwa – TYLKO gdy jednoznaczna
+        #     (homonimy typu Brzeziny miejska/wiejska nie są zgadywane)
         fb_remaining = fb[~fb['_rid'].isin(matched_rids)].copy()
         ref_no_rodz = terc['gmi_lookup'][['teryt_woj', 'nazwa_norm', 'teryt_gmina', 'teryt_powiat', 'NAZWA']].drop_duplicates().copy()
-        p2 = fb_remaining.merge(
-            ref_no_rodz,
-            on=['teryt_woj', 'nazwa_norm'],
-            how='inner',
-        )
-        p2 = p2.drop_duplicates(subset=['_rid'], keep='first')
+        p2 = fb_remaining.merge(ref_no_rodz, on=['teryt_woj', 'nazwa_norm'], how='inner')
+        n_cand = p2.groupby('_rid')['teryt_gmina'].transform('nunique')
+        n_ambig = int(p2.loc[n_cand > 1, '_rid'].nunique())
+        p2 = p2[n_cand == 1].drop_duplicates(subset=['_rid'], keep='first')
 
         fb_matched = pd.concat([p1, p2], ignore_index=True)
-        fb_matched = fb_matched.drop(
-            columns=['_rid', 'rodz_key', 'rodz_from_name', 'RODZ'], errors='ignore'
-        )
+        fb_matched = fb_matched.drop(columns=['_rid', 'rodz_key', 'rodz_from_name', 'RODZ'], errors='ignore')
 
         merged = pd.concat([merged[~unmatched_mask], fb_matched], ignore_index=True)
 
         if debug:
-            print(f"  Po fallback po nazwie: {len(merged)} wierszy")
+            print(f"  Po fallback po nazwie: {len(merged)} wierszy "
+                  f"(niejednoznaczne nazwy pominięte: {n_ambig})")
 
     return merged[merged['teryt_powiat'].notna()].drop_duplicates().copy()
 
 
+# ═══════════════════════════ CENY MIESZKAŃ (roczne, powiaty) ═══════════════════════════
 def extract_surface_category(attr_str: str) -> str:
     parts = [p.strip() for p in str(attr_str).split(';')]
     for p in parts:
@@ -354,17 +376,22 @@ def process_ceny_pivot(file_path: str, typ_miary: str, terc: dict):
     long_df = df.melt(id_vars=id_cols, value_vars=value_cols, var_name='atrybuty', value_name='wartosc_raw')
     long_df['cena_m2_zl'] = clean_numeric(long_df['wartosc_raw'])
 
-    # BUGFIX #2: zero w GUS oznacza "brak transakcji" – traktujemy jak NULL
-    long_df['cena_m2_zl'] = long_df['cena_m2_zl'].replace(0, pd.NA)
+    # zero w GUS oznacza "brak transakcji" – traktujemy jak NULL
+    long_df['cena_m2_zl'] = long_df['cena_m2_zl'].mask(long_df['cena_m2_zl'] == 0)
     long_df = long_df.dropna(subset=['cena_m2_zl']).copy()
 
     long_df['rynek'] = long_df['atrybuty'].str.extract(r'(rynek pierwotny|rynek wtórny)', flags=re.IGNORECASE)[0].str.lower()
     long_df['powierzchnia'] = long_df['atrybuty'].apply(extract_surface_category)
     long_df['rok'] = pd.to_numeric(long_df['atrybuty'].str.extract(r'\b(20\d{2})\b')[0], errors='coerce').astype('Int64')
-    long_df['kwartal'] = extract_quarter(long_df['atrybuty'])
+    long_df['kwartal'] = extract_quarter(long_df['atrybuty'])  # dla tych plików = NULL (dane roczne)
     long_df['typ_miary'] = typ_miary
 
-    # BUGFIX #3: filtrujemy wiersze, gdzie is_powiat=True, ale teryt_powiat nie został dopasowany
+    # powiaty, których nie udało się zmapować na TERC – logujemy zamiast gubić po cichu
+    lost = long_df[long_df['is_powiat'] & long_df['teryt_powiat'].isna()]['Nazwa'].unique()
+    if len(lost):
+        print(f"  ⚠️  [{typ_miary}] powiaty bez dopasowania do TERC: {len(lost)} "
+              f"(np. {list(lost[:5])})")
+
     mask_valid = long_df['is_powiat'] & long_df['teryt_powiat'].notna()
     clean_df = long_df[mask_valid][
         ['teryt_powiat', 'nazwa_powiatu', 'rok', 'kwartal', 'rynek', 'powierzchnia', 'typ_miary', 'cena_m2_zl']
@@ -381,7 +408,8 @@ def process_ceny_pivot(file_path: str, typ_miary: str, terc: dict):
     return clean_df, reszta_df
 
 
-def process_long_woj(file_path: str, terc: dict) -> pd.DataFrame:
+# ═══════════════════════════ PLIKI "LONG" ═══════════════════════════
+def process_long_woj(file_path: str, terc: dict, zero_is_missing: bool = False) -> pd.DataFrame:
     df = pd.read_csv(file_path, sep=';', dtype=str, encoding='utf-8-sig')
     df = df.loc[:, ~df.columns.str.startswith('Unnamed')]
     df['teryt_woj'] = df['Nazwa'].astype(str).str.strip().str.upper().map(terc['woj_name_to_code'])
@@ -394,6 +422,7 @@ def process_long_woj(file_path: str, terc: dict) -> pd.DataFrame:
         raise KeyError(f"Brak kolumny z rokiem. Dostępne: {list(df.columns)}")
 
     df['wartosc'] = clean_numeric(df[val_col])
+    df = mark_missing(df, 'wartosc', zero_is_missing=zero_is_missing)
     df = df.dropna(subset=['wartosc']).copy()
     df['rok'] = pd.to_numeric(df[year_col].astype(str).str.strip(), errors='coerce').astype('Int64')
 
@@ -428,7 +457,8 @@ def process_long_gmi(file_path: str, terc: dict) -> pd.DataFrame:
     print(f"  Kolumna wartości: '{val_col}' | kolumna roku: '{year_col}'")
 
     df['wartosc'] = clean_numeric(df[val_col])
-    print(f"  NaN po clean_numeric: {int(df['wartosc'].isna().sum())}/{len(df)}")
+    df = mark_missing(df, 'wartosc')  # 0 ha jest prawdziwym zerem – maskujemy tylko Atrybut 'x'
+    print(f"  NaN po clean_numeric/Atrybut: {int(df['wartosc'].isna().sum())}/{len(df)}")
     df = df.dropna(subset=['wartosc']).copy()
     print(f"  Po dropna(wartosc): {len(df)} wierszy")
 
@@ -437,16 +467,29 @@ def process_long_gmi(file_path: str, terc: dict) -> pd.DataFrame:
     return df
 
 
-def extract_indicator_name(raw_header: str) -> str:
-    parts = [p.strip() for p in str(raw_header).split(';') if p.strip()]
-    clean_parts = []
+# ═══════════════════════════ AKTYWNOŚĆ EKONOMICZNA (kwartalna, woj) ═══════════════════════════
+def parse_aktywnosc_header(h: str) -> dict:
+    """'1 kwartał;pracujący;w miastach;wartość liczbowa;2010;[tys. osób]' -> składowe."""
+    parts = [p.strip() for p in str(h).split(';') if p.strip()]
+    unit = next((p.strip('[]') for p in parts if p.startswith('[') and p.endswith(']')), None)
+    year = next((int(p) for p in parts if re.fullmatch(r'20\d{2}|19\d{2}', p)), None)
+    quarter = None
+    rest = []
     for p in parts:
-        if re.fullmatch(r'20\d{2}', p) or re.fullmatch(r'(IV|III|II|I|[1-4])\s*kwarta[łl]', p, flags=re.IGNORECASE):
+        m = re.fullmatch(r'(IV|III|II|I|[1-4])\s*kwarta[łl]', p, flags=re.IGNORECASE)
+        if m:
+            quarter = ROMAN_TO_INT.get(m.group(1).upper())
+        elif p == unit or (p.startswith('[') and p.endswith(']')) or re.fullmatch(r'(19|20)\d{2}', p):
             continue
-        if p.startswith('[') and p.endswith(']'):
+        elif p.lower() == 'wartość liczbowa':
             continue
-        clean_parts.append(p)
-    return " - ".join(clean_parts) if clean_parts else raw_header
+        else:
+            rest.append(p)
+    return {
+        'miara': rest[0] if rest else h,
+        'obszar': rest[1] if len(rest) > 1 else None,
+        'jednostka': unit, 'rok': year, 'kwartal': quarter,
+    }
 
 
 def process_aktywnosc_pivot(file_path: str, terc: dict) -> pd.DataFrame:
@@ -462,12 +505,20 @@ def process_aktywnosc_pivot(file_path: str, terc: dict) -> pd.DataFrame:
     long_df = df.melt(id_vars=id_cols, value_vars=value_cols, var_name='wskaznik_raw', value_name='wartosc_raw')
     long_df['wartosc'] = clean_numeric(long_df['wartosc_raw'])
     long_df = long_df.dropna(subset=['wartosc']).copy()
-    long_df['rok'] = pd.to_numeric(long_df['wskaznik_raw'].str.extract(r'\b(20\d{2})\b')[0], errors='coerce').astype('Int64')
-    long_df['kwartal'] = extract_quarter(long_df['wskaznik_raw'])
-    long_df['wskaznik'] = long_df['wskaznik_raw'].apply(extract_indicator_name)
-    return long_df[['teryt_woj', 'nazwa_wojewodztwa', 'rok', 'kwartal', 'wskaznik', 'wartosc']].copy()
+
+    # nagłówki parsujemy raz na unikalną wartość (819 kolumn, nie miliony wierszy)
+    meta = pd.DataFrame({h: parse_aktywnosc_header(h) for h in long_df['wskaznik_raw'].unique()}).T
+    meta.index.name = 'wskaznik_raw'
+    long_df = long_df.merge(meta.reset_index(), on='wskaznik_raw', how='left')
+    long_df['rok'] = pd.to_numeric(long_df['rok']).astype('Int64')
+    long_df['kwartal'] = pd.to_numeric(long_df['kwartal']).astype('Int64')
+    long_df['wskaznik'] = long_df['miara'] + long_df['obszar'].fillna('').map(lambda o: f" - {o}" if o else '')
+
+    return long_df[['teryt_woj', 'nazwa_wojewodztwa', 'rok', 'kwartal',
+                    'wskaznik', 'miara', 'obszar', 'jednostka', 'wartosc']].copy()
 
 
+# ═══════════════════════════ DEMOGRAFIA (roczna, gminy, xlsx) ═══════════════════════════
 def process_demografia_xlsx(file_path: str, terc: dict) -> pd.DataFrame:
     raw = read_xlsx_safe(file_path)
     print(f"[process_demografia_xlsx] {file_path}: {len(raw)} wierszy surowych")
@@ -541,11 +592,10 @@ def process_demografia_xlsx(file_path: str, terc: dict) -> pd.DataFrame:
     df = df.rename(columns={kod_col: 'Kod', nazwa_col: 'Nazwa'})
     df = map_gmina_by_name(df, terc)
     print(f"  Po map_gmina_by_name: {len(df)} wierszy")
+    empty_cols = ['teryt_gmina', 'nazwa_gminy', 'teryt_powiat', 'nazwa_powiatu',
+                  'rok', 'kwartal', 'zmiana_ludnosci_na_1000']
     if df.empty:
-        return pd.DataFrame(columns=[
-            'teryt_gmina', 'nazwa_gminy', 'teryt_powiat', 'nazwa_powiatu',
-            'rok', 'kwartal', 'zmiana_ludnosci_na_1000',
-        ])
+        return pd.DataFrame(columns=empty_cols)
 
     df['nazwa_gminy'] = df['teryt_gmina'].map(terc['gmi_code_to_name'])
     df['nazwa_powiatu'] = df['teryt_powiat'].map(terc['pow_code_to_name'])
@@ -561,21 +611,270 @@ def process_demografia_xlsx(file_path: str, terc: dict) -> pd.DataFrame:
     long_df = long_df.dropna(subset=['zmiana_ludnosci_na_1000']).copy()
     print(f"  Po dropna: {len(long_df)} wierszy")
 
-    # BUGFIX #1: pełny 4-cyfrowy rok w grupie przechwytującej
     long_df['rok'] = pd.to_numeric(
         long_df['rok_raw'].astype(str).str.extract(r'\b((?:19|20)\d{2})\b')[0], errors='coerce',
     ).astype('Int64')
     long_df['kwartal'] = pd.Series([pd.NA] * len(long_df), dtype='Int64')
 
-    # BUGFIX #3: dedup ziarna (teryt_gmina, rok) – 12 kolizji po zmianie statusu gminy
+    # dedup ziarna (teryt_gmina, rok) – kolizje po zmianie statusu gminy; zostawiamy pierwszy
+    n_before = len(long_df)
     long_df = long_df.drop_duplicates(subset=['teryt_gmina', 'rok'], keep='first')
+    if n_before != len(long_df):
+        print(f"  Usunięto {n_before - len(long_df)} duplikatów (teryt_gmina, rok)")
 
-    return long_df[[
-        'teryt_gmina', 'nazwa_gminy', 'teryt_powiat', 'nazwa_powiatu',
-        'rok', 'kwartal', 'zmiana_ludnosci_na_1000',
-    ]].copy()
+    return long_df[empty_cols].copy()
 
 
+# ═══════════════════════════ INTERPOLACJA ROCZNE -> KWARTALNE ═══════════════════════════
+# smooth_mean – średnie/mediany z roku (ceny): gładka krzywa, średnia 4 kwartałów == wartość roczna
+# smooth_sum  – przepływy roczne (przyrost ludności): suma 4 kwartałów == wartość roczna
+# stock       – stany na koniec roku (grunty, ha): PCHIP przez punkty Q4
+# To wygładzanie, nie nowa informacja – nie liczyć z tego zmienności/sezonowości kwartalnej.
+_MATRIX_CACHE: dict = {}
+
+
+def _smooth_disagg_matrix(present: tuple) -> np.ndarray:
+    """M (4N x k): kwartały = M @ lata_obserwowane. min ||D2 x||^2 przy A x = y (układ KKT)."""
+    if present in _MATRIX_CACHE:
+        return _MATRIX_CACHE[present]
+
+    n_years = len(present)
+    n = 4 * n_years
+    idx = [j for j, p in enumerate(present) if p]
+    k = len(idx)
+
+    if k < 2:  # za mało punktów na krzywą -> wartość stała
+        M = np.zeros((n, max(k, 1)))
+        M[:, 0] = 1.0
+        _MATRIX_CACHE[present] = M
+        return M
+
+    A = np.zeros((k, n))
+    for r, j in enumerate(idx):
+        A[r, 4 * j:4 * j + 4] = 0.25
+
+    D = np.zeros((n - 2, n))
+    for i in range(n - 2):
+        D[i, i:i + 3] = (1.0, -2.0, 1.0)
+    H = D.T @ D
+
+    K = np.block([[2.0 * H, A.T], [A, np.zeros((k, k))]])
+    rhs = np.vstack([np.zeros((n, k)), np.eye(k)])
+    try:
+        sol = np.linalg.solve(K, rhs)
+    except np.linalg.LinAlgError:
+        sol = np.linalg.lstsq(K, rhs, rcond=None)[0]
+
+    M = sol[:n]
+    _MATRIX_CACHE[present] = M
+    return M
+
+
+def _gap_ok_mask(pattern: np.ndarray, max_gap: int) -> np.ndarray:
+    """Wolno wypełnić tylko lata między pierwszym a ostatnim obserwowanym, w lukach <= max_gap."""
+    n = len(pattern)
+    ok = np.zeros(n, dtype=bool)
+    idx = np.flatnonzero(pattern)
+    if idx.size == 0:
+        return ok
+    first, last = idx[0], idx[-1]
+    ok[first:last + 1] = True
+    j = first
+    while j <= last:
+        if not pattern[j]:
+            s = j
+            while not pattern[j]:
+                j += 1
+            if j - s > max_gap:
+                ok[s:j] = False
+        else:
+            j += 1
+    return ok
+
+
+def _to_long(index, keys, years, out, value_col) -> pd.DataFrame:
+    keys_df = index.to_frame(index=False)[keys]
+    n_rows, n_q = out.shape
+    long = keys_df.loc[keys_df.index.repeat(n_q)].reset_index(drop=True)
+    long['rok'] = np.tile(np.repeat(years, 4), n_rows).astype(int)
+    long['kwartal'] = np.tile(np.tile([1, 2, 3, 4], len(years)), n_rows).astype(int)
+    long[value_col] = out.ravel()
+    long = long.dropna(subset=[value_col]).copy()
+    long['okres'] = long['rok'].astype(str) + 'Q' + long['kwartal'].astype(str)
+    long['czy_interpolowane'] = True
+    return long.reset_index(drop=True)
+
+
+def disaggregate_smooth(df: pd.DataFrame, keys: list, value_col: str,
+                        year_col: str = 'rok', agg: str = 'mean', max_gap: int = 1,
+                        min_val: float | None = None,
+                        log_space: bool = False) -> pd.DataFrame:
+    """Interpolacja roczne -> kwartalne.
+
+    log_space=True (tylko dla agg='mean', czyli ceny/stawki):
+      * rozwiązanie liczone w logarytmie -> kwartały z definicji > 0,
+      * po exp() mnożnik per (wiersz, rok) przywraca równość
+        średniej ARYTMETYCZNEJ kwartałów i obserwacji rocznej.
+    """
+    d = df[keys + [year_col, value_col]].dropna().copy()
+    d[year_col] = d[year_col].astype(int)
+    d[value_col] = d[value_col].astype(float)
+    if d.empty:
+        return pd.DataFrame(columns=keys + ['rok', 'kwartal', value_col,
+                                            'okres', 'czy_interpolowane'])
+    if log_space and agg != 'mean':
+        raise ValueError("log_space=True ma sens tylko dla agg='mean' "
+                         "(ceny, stawki) – nie dla sum/przepływów")
+
+    wide = d.groupby(keys + [year_col])[value_col].first().unstack(year_col)
+    years = np.arange(wide.columns.min(), wide.columns.max() + 1)
+    wide = wide.reindex(columns=years)
+
+    vals = wide.to_numpy(float)
+    present = ~np.isnan(vals)
+
+    if log_space:
+        bad = present & (vals <= 0)
+        if bad.any():
+            raise ValueError(
+                f"log_space=True: {int(bad.sum())} obserwowanych wartości <= 0 "
+                f"(np. {vals[bad][:5].tolist()}) – odfiltruj je przed interpolacją "
+                f"(np. maskowaniem zer w process_*)."
+            )
+        work_vals = np.where(present, np.log(vals), np.nan)
+    else:
+        work_vals = vals
+
+    out = np.full((len(wide), 4 * len(years)), np.nan)
+
+    groups: dict = {}
+    for i, row in enumerate(present):
+        groups.setdefault(tuple(bool(x) for x in row), []).append(i)
+
+    for pat, rows in groups.items():
+        if not any(pat):
+            continue
+        pat_arr = np.array(pat, dtype=bool)
+        M = _smooth_disagg_matrix(pat)          # ta sama macierz dla log i liniowej
+        res = work_vals[np.ix_(rows, np.flatnonzero(pat_arr))] @ M.T
+
+        if log_space:
+            res = np.exp(res)
+            # M gwarantuje mean(log x) = log y  <=>  geom-mean(x) = y.
+            # Chcemy mean(x) = y (arytmetyczna), więc skalujemy każdy
+            # (wiersz, rok) mnożnikiem y / mean(x). Dla cen to <1%.
+            obs_years = np.flatnonzero(pat_arr)
+            obs_vals = vals[np.ix_(rows, obs_years)]
+            for j_idx, year_pos in enumerate(obs_years):
+                seg = res[:, 4 * year_pos: 4 * year_pos + 4]
+                cur = np.nanmean(seg, axis=1)
+                target = obs_vals[:, j_idx]
+                with np.errstate(divide='ignore', invalid='ignore'):
+                    scale = np.where(cur > 0, target / cur, 1.0)
+                res[:, 4 * year_pos: 4 * year_pos + 4] = seg * scale[:, None]
+
+        res[:, ~np.repeat(_gap_ok_mask(pat_arr, max_gap), 4)] = np.nan
+
+        if min_val is not None:
+            # po log_space i tak nie powinno zadziałać (exp > 0), ale
+            # zostawiamy jako pas bezpieczeństwa dla liniowego wariantu
+            res = np.where(np.isnan(res), np.nan, np.maximum(res, min_val))
+        out[rows] = res
+
+    if agg == 'sum':
+        out = out / 4.0
+    return _to_long(wide.index, keys, years, out, value_col)
+
+
+def disaggregate_stock(df: pd.DataFrame, keys: list, value_col: str,
+                       year_col: str = 'rok', max_gap: int = 1) -> pd.DataFrame:
+    """Stan na koniec roku (Q4) -> PCHIP po kwartałach. Q1–Q3 pierwszego roku = brak."""
+    d = df[keys + [year_col, value_col]].dropna().copy()
+    d[year_col] = d[year_col].astype(int)
+    d[value_col] = d[value_col].astype(float)
+
+    frames = []
+    for key, g in d.groupby(keys, sort=False):
+        g = g.drop_duplicates(year_col).sort_values(year_col)
+        t = g[year_col].to_numpy() * 4 + 3
+        y = g[value_col].to_numpy()
+        if len(t) == 1:
+            grid, v = t.copy(), y.copy()
+        else:
+            grid = np.arange(t[0], t[-1] + 1)
+            v = PchipInterpolator(t, y)(grid) if PchipInterpolator else np.interp(grid, t, y)
+            for i in np.flatnonzero(np.diff(t) > (max_gap + 1) * 4):
+                v[(grid > t[i]) & (grid < t[i + 1])] = np.nan
+        key = key if isinstance(key, tuple) else (key,)
+        f = pd.DataFrame({k: [kv] * len(grid) for k, kv in zip(keys, key)})
+        f['rok'] = grid // 4
+        f['kwartal'] = grid % 4 + 1
+        f[value_col] = v
+        frames.append(f)
+
+    if not frames:
+        return pd.DataFrame(columns=keys + ['rok', 'kwartal', value_col, 'okres', 'czy_interpolowane'])
+    long = pd.concat(frames, ignore_index=True).dropna(subset=[value_col])
+    long['okres'] = long['rok'].astype(str) + 'Q' + long['kwartal'].astype(str)
+    long['czy_interpolowane'] = long['kwartal'] != 4   # Q4 = wartość obserwowana
+    return long.reset_index(drop=True)
+
+
+def check_aggregate_preserved(q: pd.DataFrame, annual: pd.DataFrame, keys: list,
+                              value_col: str, agg: str = 'mean') -> float:
+    fn = 'mean' if agg == 'mean' else 'sum'
+    qa = q.groupby(keys + ['rok'])[value_col].agg(fn).rename('q')
+    a = annual.dropna(subset=[value_col]).groupby(keys + ['rok'])[value_col].first().rename('a')
+    j = pd.concat([qa, a], axis=1, join='inner')
+    return float((j['q'] - j['a']).abs().max()) if len(j) else float('nan')
+
+
+def build_quarterly_tables(con) -> None:
+    print("\nInterpolacja roczne -> kwartalne:")
+    cols = lambda t: [r[0] for r in con.execute(f"DESCRIBE {t}").fetchall()]
+
+    uslugi_keys = ['teryt_woj', 'nazwa_wojewodztwa', 'kategoria_uslugi']
+    if 'jednostka' in cols('silver_ceny_uslug'):
+        uslugi_keys.append('jednostka')
+
+    specs = [
+        dict(src='silver_ceny_mieszkan', dst='silver_ceny_mieszkan_kw',
+             method='smooth', agg='mean',
+             keys=['teryt_powiat', 'nazwa_powiatu', 'rynek', 'powierzchnia', 'typ_miary'],
+             value='cena_m2_zl', min_val=1.0, log_space=True),          # ← nowe
+        dict(src='silver_ceny_uslug', dst='silver_ceny_uslug_kw',
+             method='smooth', agg='mean',
+             keys=uslugi_keys, value='cena_uslugi_zl',
+             min_val=0.01, log_space=True),                              # ← nowe
+        dict(src='silver_demografia_gminy', dst='silver_demografia_gminy_kw',
+             method='smooth', agg='sum',
+             keys=['teryt_gmina', 'nazwa_gminy', 'teryt_powiat', 'nazwa_powiatu'],
+             value='zmiana_ludnosci_na_1000', min_val=None, log_space=False),
+        dict(src='silver_grunty_mieszkaniowe', dst='silver_grunty_mieszkaniowe_kw',
+             method='stock',
+             keys=['teryt_gmina', 'nazwa_gminy', 'teryt_powiat', 'nazwa_powiatu', 'kategoria'],
+             value='powierzchnia_gruntow_ha'),
+    ]
+
+    for s in specs:
+        annual = con.execute(f"SELECT * FROM {s['src']}").df()
+        if annual.empty:
+            print(f"  ⚠️  {s['src']} pusta – pomijam")
+            continue
+        if s['method'] == 'smooth':
+            q = disaggregate_smooth(
+                annual, s['keys'], s['value'],
+                agg=s['agg'],
+                min_val=s.get('min_val'),
+                log_space=s.get('log_space', False),
+            )
+            err = check_aggregate_preserved(q, annual, s['keys'], s['value'], s['agg'])
+            print(f"  {s['src']}: max |agregat_kwartałów − roczna| = {err:.2e}")
+        else:
+            q = disaggregate_stock(annual, s['keys'], s['value'])
+        _safe_write(con, q, s['dst'])
+
+# ═══════════════════════════ ZAPIS I POTOK ═══════════════════════════
 def _safe_write(con, df: pd.DataFrame, table_name: str) -> int:
     if df is None:
         df = pd.DataFrame()
@@ -607,60 +906,63 @@ def _safe_write(con, df: pd.DataFrame, table_name: str) -> int:
 
     cnt = int(con.execute(f"SELECT COUNT(*) FROM {table_name}").fetchall()[0][0])
     flag = "✓" if cnt == len(df) else "⚠️"
-    print(f"  {flag} {table_name:<32} | źródło: {len(df):>8,} | w bazie: {cnt:>8,}")
+    print(f"  {flag} {table_name:<34} | źródło: {len(df):>8,} | w bazie: {cnt:>8,}")
     return cnt
 
 
 def run_pr5_pipeline():
-    print(f"Rozpoczynanie potoku GUS (Bronze -> Silver) w bazie: {DB_PATH}")
+    print(f"Rozpoczynanie potoku GUS (Bronze -> Silver -> Silver kwartalny) w bazie: {DB_PATH}")
     terc = build_silver_terc(find_file('TERC_Urzedowy'))
 
     mediana_df, r1 = process_ceny_pivot(find_file('Mediana_zam2'), 'mediana', terc)
     srednia_df, r2 = process_ceny_pivot(find_file('Srednia_zam2'), 'srednia', terc)
     silver_ceny_mieszkan = pd.concat([mediana_df, srednia_df], ignore_index=True)
     ceny_m2_reszta = pd.concat([r1, r2], ignore_index=True).drop_duplicates()
+    print(f"  Ceny mieszkań: {len(silver_ceny_mieszkan):,} wierszy (ROCZNE; kwartał = NULL)")
 
-    print(f"  Ceny mieszkań: {len(silver_ceny_mieszkan):,} wierszy "
-          f"(NULL teryt_powiat: {int(silver_ceny_mieszkan['teryt_powiat'].isna().sum())}, "
-          f"cena=0: {int((silver_ceny_mieszkan['cena_m2_zl'] == 0).sum())})")
-
-    wyn_raw = process_long_woj(find_file('Średnie_wynagrodzenie'), terc)
-    silver_wynagrodzenia = wyn_raw[['teryt_woj', 'nazwa_wojewodztwa', 'rok', 'kwartal', 'wartosc']].rename(
+    # ── wynagrodzenia (kwartalne): 0 i Atrybut 'x' = brak danych, zachowujemy rodzaj wynagrodzenia
+    wyn_raw = process_long_woj(find_file('Średnie_wynagrodzenie'), terc, zero_is_missing=True)
+    rodzaj_col = _find_col(wyn_raw.columns, [r'^wynagrodzenie'], required=False)
+    wyn_cols = ['teryt_woj', 'nazwa_wojewodztwa', 'rok', 'kwartal']
+    if rodzaj_col:
+        wyn_raw = wyn_raw.rename(columns={rodzaj_col: 'rodzaj_wynagrodzenia'})
+        wyn_cols.append('rodzaj_wynagrodzenia')
+    silver_wynagrodzenia = wyn_raw[wyn_cols + ['wartosc']].rename(
         columns={'wartosc': 'wynagrodzenie_brutto_zl'}
     )
+    n_nokw = int(silver_wynagrodzenia['kwartal'].isna().sum())
+    if n_nokw:
+        print(f"  ⚠️  Wynagrodzenia: {n_nokw} wierszy bez rozpoznanego kwartału (sprawdź kolumnę 'Okresy')")
 
+    # ── grunty pod budownictwo mieszkaniowe (ha, rocznie) – to NIE jest liczba mieszkań
     zasoby_raw = process_long_gmi(find_file('Ilość_mieszkań_w_gminie'), terc)
-    excluded_cols = {
-        'Kod', 'Nazwa', 'Rok', 'Wartosc', 'Wartość', 'Jednostka miary', 'Atrybut',
-        'Kwartał', 'Kwartal', 'Okres', 'nazwa_clean', 'nazwa_norm', 'RODZ',
-        'teryt_woj', 'teryt_gmina', 'teryt_powiat', 'NAZWA', 'nazwa_gminy', 'nazwa_powiatu',
-        'wartosc', 'rok', 'kwartal'
-    }
-    kat_candidates = [c for c in zasoby_raw.columns if c not in excluded_cols]
-
     base_cols = ['teryt_gmina', 'nazwa_gminy', 'teryt_powiat', 'nazwa_powiatu', 'rok', 'kwartal']
-    if kat_candidates:
-        kat_col = kat_candidates[0]
-        silver_zasoby_mieszkan = zasoby_raw[base_cols + [kat_col, 'wartosc']].rename(
-            columns={kat_col: 'kategoria', 'wartosc': 'liczba_mieszkan'}
-        )
-    else:
-        silver_zasoby_mieszkan = zasoby_raw[base_cols + ['wartosc']].assign(kategoria='ogółem').rename(
-            columns={'wartosc': 'liczba_mieszkan'}
-        )
-    print(f"  Zasoby mieszkaniowe przed DuckDB: {len(silver_zasoby_mieszkan)} wierszy")
+    kat_col = _find_col(zasoby_raw.columns, [r'^grunty'], required=False)
+    if kat_col is None:
+        excluded = {'Kod', 'Nazwa', 'Rok', 'Wartosc', 'Wartość', 'Jednostka miary', 'Atrybut',
+                    'Kwartał', 'Kwartal', 'Okres', 'nazwa_clean', 'nazwa_norm', 'RODZ',
+                    'teryt_woj', 'teryt_gmina', 'teryt_powiat', 'NAZWA', 'nazwa_gminy',
+                    'nazwa_powiatu', 'wartosc', 'rok', 'kwartal'}
+        cand = [c for c in zasoby_raw.columns if c not in excluded]
+        kat_col = cand[0] if cand else None
+    jedn = zasoby_raw['Jednostka miary'] if 'Jednostka miary' in zasoby_raw.columns else 'ha'
+    silver_grunty = zasoby_raw[base_cols].copy()
+    silver_grunty['kategoria'] = zasoby_raw[kat_col] if kat_col else 'ogółem'
+    silver_grunty['jednostka'] = jedn
+    silver_grunty['powierzchnia_gruntow_ha'] = zasoby_raw['wartosc']
+    print(f"  Grunty mieszkaniowe przed DuckDB: {len(silver_grunty)} wierszy")
 
-    uslugi_raw = process_long_woj(find_file('47KATEGORIEUSLUG'), terc)
+    # ── ceny usług (roczne): 0 i 'x' = brak, zachowujemy jednostkę
+    uslugi_raw = process_long_woj(find_file('47KATEGORIEUSLUG'), terc, zero_is_missing=True)
     usl_kat_col = [c for c in uslugi_raw.columns if 'Rodzaje' in c or 'Towary' in c][-1]
-    silver_ceny_uslug = uslugi_raw[['teryt_woj', 'nazwa_wojewodztwa', 'rok', 'kwartal', usl_kat_col, 'wartosc']].rename(
-        columns={usl_kat_col: 'kategoria_uslugi', 'wartosc': 'cena_uslugi_zl'}
+    usl_cols = ['teryt_woj', 'nazwa_wojewodztwa', 'rok', 'kwartal', usl_kat_col, 'wartosc']
+    if 'Jednostka miary' in uslugi_raw.columns:
+        usl_cols.insert(-1, 'Jednostka miary')
+    silver_ceny_uslug = uslugi_raw[usl_cols].rename(
+        columns={usl_kat_col: 'kategoria_uslugi', 'wartosc': 'cena_uslugi_zl',
+                 'Jednostka miary': 'jednostka'}
     ).copy()
-
-    # BUGFIX #2 (c.d.): 0 zł za usługę = brak danych
-    n_zeros_uslug = int((silver_ceny_uslug['cena_uslugi_zl'] == 0).sum())
-    silver_ceny_uslug['cena_uslugi_zl'] = silver_ceny_uslug['cena_uslugi_zl'].replace(0, pd.NA)
-    silver_ceny_uslug = silver_ceny_uslug.dropna(subset=['cena_uslugi_zl']).copy()
-    print(f"  Ceny usług: wyfiltrowano {n_zeros_uslug} zer, pozostało {len(silver_ceny_uslug):,} wierszy")
+    print(f"  Ceny usług: {len(silver_ceny_uslug):,} wierszy (po usunięciu zer i Atrybut 'x')")
 
     silver_aktywnosc = process_aktywnosc_pivot(find_file('Aktywność_Ekonomiczna'), terc)
     silver_demografia = process_demografia_xlsx(find_file('Zmiana_Ludności'), terc)
@@ -673,17 +975,20 @@ def run_pr5_pipeline():
     _safe_write(con, terc['gmi_df'], 'silver_terc_gmi')
     _safe_write(con, silver_ceny_mieszkan, 'silver_ceny_mieszkan')
     _safe_write(con, silver_wynagrodzenia, 'silver_wynagrodzenia')
-    _safe_write(con, silver_zasoby_mieszkan, 'silver_zasoby_mieszkan')
+    _safe_write(con, silver_grunty, 'silver_grunty_mieszkaniowe')
     _safe_write(con, silver_ceny_uslug, 'silver_ceny_uslug')
     _safe_write(con, silver_aktywnosc, 'silver_aktywnosc_ekonomiczna')
     _safe_write(con, silver_demografia, 'silver_demografia_gminy')
     _safe_write(con, ceny_m2_reszta, 'ceny_m2_reszta')
 
+    # roczne -> kwartalne (tabele *_kw)
+    build_quarterly_tables(con)
+
     print("\nStan bazy:")
     for (tbl_name,) in con.execute("SHOW TABLES").fetchall():
         cnt = int(con.execute(f"SELECT COUNT(*) FROM {tbl_name}").fetchall()[0][0])
         flag = "   ⚠️  PUSTA" if cnt == 0 else ""
-        print(f"  - {tbl_name:<32} | Wierszy: {cnt:,}{flag}")
+        print(f"  - {tbl_name:<34} | Wierszy: {cnt:,}{flag}")
     con.close()
 
 

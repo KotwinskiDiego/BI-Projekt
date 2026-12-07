@@ -1,3 +1,12 @@
+/finwire/.databrickscfg
+/finwire/__pycache__
+/gus/.databrickscfg
+/gus/data
+.idea
+__pycache__/
+*.pyc
+*.duckdb.venv
+
 .venv
 .env
 dane

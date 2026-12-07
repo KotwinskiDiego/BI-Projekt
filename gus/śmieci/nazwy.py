@@ -1,7 +1,7 @@
 import os
 import csv
 
-FOLDER_PATH = 'data/bronze'
+FOLDER_PATH = '../data'
 
 print(f"=== SPIS PLIKÓW I STRUKTURA DANYCH ({os.path.abspath(FOLDER_PATH)}) ===\n")
 
