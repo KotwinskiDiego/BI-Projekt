@@ -1,4 +1,5 @@
 /finwire/.databrickscfg
+/finwire/__pycache__
 /gus/.databrickscfg
 /gus/data
 .idea

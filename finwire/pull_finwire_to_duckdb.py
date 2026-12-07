@@ -37,19 +37,9 @@ DEFAULT_DUCKDB_PATH = "finwire_data.duckdb"
 
 
 @dataclass
-class DuckDBConfig:
-    path: str
-
-
-@dataclass
 class ApiDataset:
     dataset_id: str
     endpoint: str
-
-
-DUCKDB_CONFIG = DuckDBConfig(
-    path=DEFAULT_DUCKDB_PATH,
-)
 
 API_DATASETS: list[ApiDataset] = [
     ApiDataset("snapshot", "/v1/snapshot"),
@@ -315,23 +305,6 @@ def extract_snapshot_records(data: dict[str, Any]) -> list[dict[str, Any]]:
                     records.append(record)
     
     return records if records else [data]
-    """Extract common metadata fields from record."""
-    metadata: dict[str, Any] = {}
-    
-    if "id" in record:
-        metadata["record_id"] = record["id"]
-    if "code" in record:
-        metadata["record_code"] = record["code"]
-    if "date" in record:
-        metadata["record_date"] = record["date"]
-    if "period" in record:
-        metadata["record_period"] = record["period"]
-    if "year" in record:
-        metadata["record_year"] = record["year"]
-    if "quarter" in record:
-        metadata["record_quarter"] = record["quarter"]
-    
-    return metadata
 
 
 def ensure_dataset_tables(conn: duckdb.DuckDBPyConnection) -> None:
@@ -365,7 +338,6 @@ def ensure_dataset_tables(conn: duckdb.DuckDBPyConnection) -> None:
 
 def ensure_dataset_table(
     conn: duckdb.DuckDBPyConnection,
-    dataset_id: str,
     table_name: str,
     sample_record: dict[str, Any],
 ) -> set[str]:
@@ -376,7 +348,6 @@ def ensure_dataset_table(
         return {row[1] for row in result}
     
     flattened = record_to_columns(sample_record)
-    metadata = extract_record_metadata(sample_record)
     
     columns: dict[str, str] = {
         "record_index": "BIGINT",
@@ -493,10 +464,10 @@ def process_dataset(
     data = payload.get("data", {})
     
     if isinstance(data, list):
-        records = data
+        records = [item for item in data if isinstance(item, dict)]
     elif isinstance(data, dict):
         if "entries" in data and isinstance(data["entries"], list):
-            records = data["entries"]
+            records = [item for item in data["entries"] if isinstance(item, dict)]
         elif dataset.dataset_id == "snapshot":
             records = extract_snapshot_records(data)
         elif dataset.dataset_id == "public-debt":
@@ -511,7 +482,7 @@ def process_dataset(
     table_name = dataset_table_name(dataset.dataset_id)
     pulled_at = datetime.now(timezone.utc)
     
-    ensure_dataset_table(conn, dataset.dataset_id, table_name, records[0])
+    ensure_dataset_table(conn, table_name, records[0])
     
     record_count = insert_records(
         conn,
