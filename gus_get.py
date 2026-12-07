@@ -4,17 +4,18 @@ import json
 import time
 import requests
 
-from pathlib import Path
 from dotenv import load_dotenv
+
+from pipeline import config
 
 load_dotenv()
 
 API_KEY = os.getenv("GUS_API_KEY")
 BASE_URL = "https://bdl.stat.gov.pl/api/v1"
 
-KATALOG = Path("dane")
-SLOWNIKI = KATALOG / "slowniki"
-STATYSTYKI = KATALOG / "statystyki"
+KATALOG = config.DANE
+SLOWNIKI = config.SLOWNIKI
+STATYSTYKI = config.STATYSTYKI
 
 SLOWNIKI.mkdir(parents=True, exist_ok=True)
 STATYSTYKI.mkdir(parents=True, exist_ok=True)
@@ -141,5 +142,3 @@ if __name__ == "__main__":
     pobierz_statystyki(JEDNOSTKI,ZMIENNE)
 
     print("\nKoniec programu.")
-import schedule
-schedule.every().monday.at("08:00").do(pobierz)
